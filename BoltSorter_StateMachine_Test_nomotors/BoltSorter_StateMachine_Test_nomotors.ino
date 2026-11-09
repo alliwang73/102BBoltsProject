@@ -1,8 +1,3 @@
-// Manual-count version of BoltSorter_StateMachine_Test.ino.
-// HUZZAH32: switch C -> GND, NO -> TEST_SWITCH_PIN. No motor hardware required.
-// Arduino core 2.x compatible; only Arduino.h is needed. No PWM/encoder setup.
-// Serial Monitor: 115200 baud, Newline or Both NL & CR.
-// Commands (one per line): g, b, r, d, x, or signed relative encoder position.
 #include <Arduino.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -10,35 +5,35 @@
 #include <stdint.h>
 #include <string.h>
 
-// ---------------- Only hardware placeholder: assign before uploading ----------------
-constexpr int TEST_SWITCH_PIN = 33; // Select an exposed GPIO supporting INPUT_PULLUP.
+// ===== PIN ASSIGNMENTS AND ADJUSTABLE CONSTANTS =====
+constexpr int TEST_SWITCH_PIN = 33;
 
-// ---------------- Original test values, retained for comparison ----------------
 constexpr long COUNTS_PER_REV = 1440;
 constexpr long FEEDER_TEST_COUNTS = 720;
 constexpr long SORTER_TEST_COUNTS = 300;
 constexpr long FLAP_TEST_COUNTS = 200;
-constexpr int GOOD_DIRECTION = 1; // GOOD positive, BAD negative; reverse with -1.
-constexpr long POSITION_TOLERANCE = 10; // Original strict abs(error) < 10 comparison.
-constexpr int SPEED_TOLERANCE = 2; // Reference only: no simulated velocity needed.
-constexpr unsigned long MOVE_TIMEOUT_MS = 3000; // Reference only: NEVER enforced here.
+constexpr int GOOD_DIRECTION = 1;
+constexpr long POSITION_TOLERANCE = 10;
+constexpr int SPEED_TOLERANCE = 2;
+constexpr unsigned long MOVE_TIMEOUT_MS = 3000;
 constexpr unsigned long INSPECT_TIMEOUT_MS = 10000;
 constexpr unsigned long SWITCH_TIMEOUT_MS = 10000;
 constexpr unsigned long FLAP_DWELL_MS = 500;
-constexpr unsigned long CONTROL_PERIOD_US = 10000; // Reference only: no control tick.
+constexpr unsigned long CONTROL_PERIOD_US = 10000;
 constexpr unsigned long DEBOUNCE_MS = 20;
-// Enable only if desired. Counts always wait indefinitely for manual entry.
+
 constexpr bool ENABLE_INSPECTION_TIMEOUT = false;
 constexpr bool ENABLE_SWITCH_TIMEOUT = false;
-constexpr size_t SERIAL_LINE_CAPACITY = 48; // Includes terminating NUL.
+constexpr size_t SERIAL_LINE_CAPACITY = 48;
 
+// ===== STATE DEFINITIONS AND GLOBAL VARIABLES =====
 enum State : uint8_t {
   WAIT_FOR_BOLT, ROTATE_FEEDER_WHEEL, BOLT_CHAMBER, ROTATE_BOLT,
   BUTTON_PRESSED, ROTATE_SORTER, WAIT_FLAP_BUTTON, RELEASE_FLAP,
   RESET_FLAP, FAULT
 };
 
-// Explicit declarations keep Arduino's prototype generation unambiguous.
+// ===== FUNCTION DECLARATIONS =====
 const char *stateName(State s);
 void enterState(State next);
 void fault(const char *reason);
@@ -48,6 +43,7 @@ void readSerial(char &cmd, bool &moveDone);
 void runStateMachine(bool pressed, char cmd, bool moveDone);
 bool validSwitchPin();
 
+// ===== STATE NAMES =====
 const char *stateName(State s) {
   switch (s) {
     case WAIT_FOR_BOLT: return "WAIT_FOR_BOLT";
@@ -64,18 +60,19 @@ const char *stateName(State s) {
   }
 }
 
-// Same debounced falling-edge behavior as the motor-enabled test.
-// A switch held at startup does not count until released and pressed again.
+// ===== SWITCH INPUT =====
 struct TestSwitch {
   int raw = HIGH, stable = HIGH;
   unsigned long changedMs = 0;
   bool armed = false;
+  // ===== SERVICE FUNCTIONS =====
   void begin() {
     pinMode(TEST_SWITCH_PIN, INPUT_PULLUP);
     raw = stable = digitalRead(TEST_SWITCH_PIN);
     changedMs = millis();
     armed = false;
   }
+  // ===== EVENT CHECKERS =====
   bool update() {
     int reading = digitalRead(TEST_SWITCH_PIN);
     if (reading != raw) { raw = reading; changedMs = millis(); }
@@ -89,10 +86,11 @@ struct TestSwitch {
   }
 };
 
-// Manual replacement for TestMotor: NO encoder, PWM, or automatic progress.
+// ===== MANUAL MOTOR SIMULATION =====
 struct ManualMotor {
   bool enabled = false, hasEntry = false;
   long pos = 0, target = 0;
+  // ===== SERVICE FUNCTIONS =====
   void stop() { enabled = false; }
   void prompt() { Serial.println("[INPUT] Enter simulated relative encoder count (signed integer):"); }
   void moveBy(long counts) {
@@ -102,30 +100,36 @@ struct ManualMotor {
                   target, target >= 0 ? "forward (+)" : "reverse (-)");
     prompt();
   }
+  // ===== EVENT CHECKERS =====
   bool submit(long entered) {
     if (!enabled) return false;
+    // ===== SERVICE FUNCTIONS =====
     pos = entered; hasEntry = true;
-    // Widen first: extreme valid 32-bit input cannot overflow error arithmetic.
+
     int64_t error = (int64_t)target - (int64_t)pos;
     Serial.printf("[ENCODER SIM] Entered: %ld; target: %ld\n", pos, target);
+    // ===== EVENT CHECKERS =====
     if (error > -POSITION_TOLERANCE && error < POSITION_TOLERANCE) {
-      stop(); // Accepted position is assumed stopped; no velocity check.
+      // ===== SERVICE FUNCTIONS =====
+      stop();
       Serial.printf("[ENCODER SIM] Target reached: %ld / %ld; simulated motor stopped\n", pos, target);
       return true;
     }
+    // ===== SERVICE FUNCTIONS =====
     Serial.printf("[ENCODER SIM] Target not reached; remaining signed error=%lld counts\n", (long long)error);
     prompt();
     return false;
   }
 };
 
+// ===== STATE DEFINITIONS AND GLOBAL VARIABLES =====
 TestSwitch testSwitch;
 ManualMotor motor;
 State state = WAIT_FOR_BOLT;
 unsigned long stateStartMs = 0, phaseStartMs = 0;
 int boltStep = 0;
 long sorterDelta = 0;
-// Independent logical funnel position, initially centered on boot only.
+
 long sorterPosition = 0, sorterTarget = 0, sorterStartPosition = 0;
 char inspection = 0;
 bool hardwareReady = false, sorterAtTarget = false, flapAtTarget = false;
@@ -133,15 +137,17 @@ char serialLine[SERIAL_LINE_CAPACITY];
 size_t serialLength = 0;
 bool serialOverflow = false;
 
+// ===== SERVICE FUNCTIONS =====
 void fault(const char *reason) {
   if (state == ROTATE_SORTER && motor.enabled) {
-    sorterPosition = sorterStartPosition + motor.pos; // Preserve latest manual position on recovery.
+    sorterPosition = sorterStartPosition + motor.pos;
   }
   motor.stop();
   Serial.printf("[FAULT] State=%s; reason=%s\n", stateName(state), reason);
   enterState(FAULT);
 }
 
+// ===== STATE TRANSITIONS AND STATE ACTIONS =====
 void enterState(State next) {
   motor.stop();
   Serial.printf("[TRANSITION] %s -> %s\n", stateName(state), stateName(next));
@@ -200,6 +206,7 @@ void enterState(State next) {
   }
 }
 
+// ===== SERVICE FUNCTIONS =====
 void diagnostic() {
   Serial.printf("[DIAGNOSTIC] funnelPosition=%ld funnelTarget=%ld travel=%ld\n",
                 sorterPosition, sorterTarget, sorterDelta);
@@ -219,12 +226,12 @@ void diagnostic() {
   if (state == RELEASE_FLAP && flapAtTarget) Serial.println("[DIAGNOSTIC] Expected: automatic dwell completion.");
 }
 
-// Each line yields at most one command OR one manual movement-completion event.
+// ===== SERIAL INPUT HANDLING =====
 void processLine(char *line, char &cmd, bool &moveDone) {
   while (isspace((unsigned char)*line)) ++line;
   size_t length = strlen(line);
   while (length && isspace((unsigned char)line[length - 1])) line[--length] = '\0';
-  if (!length) return; // Includes the LF half of CRLF and blank lines.
+  if (!length) return;
   if (length == 1 && (line[0] == 'g' || line[0] == 'b' || line[0] == 'r' || line[0] == 'd' || line[0] == 'x')) {
     char c = line[0];
     if (c == 'd') diagnostic();
@@ -234,7 +241,7 @@ void processLine(char *line, char &cmd, bool &moveDone) {
     else Serial.printf("[INPUT] Command %c does not apply in %s. Send d for guidance.\n", c, stateName(state));
     return;
   }
-  // Require optional sign followed ONLY by decimal digits; reject 720abc, 2.4, etc.
+
   char *digits = line;
   if (*digits == '+' || *digits == '-') ++digits;
   bool valid = *digits != '\0';
@@ -253,8 +260,6 @@ void processLine(char *line, char &cmd, bool &moveDone) {
   moveDone = motor.submit((long)value);
 }
 
-// Bounded work, fixed buffer, no parseInt/readStringUntil waits or dynamic Strings.
-// Stop at each line ending so one line cannot complete two successive movements.
 void readSerial(char &cmd, bool &moveDone) {
   for (int budget = 0; budget < 32 && Serial.available(); ++budget) {
     char c = (char)Serial.read();
@@ -264,13 +269,14 @@ void readSerial(char &cmd, bool &moveDone) {
       serialLength = 0; serialOverflow = false;
       return;
     }
-    // Reject embedded control characters rather than silently changing a number.
+
     if ((unsigned char)c < 32 && c != '\t') { serialOverflow = true; continue; }
     if (serialLength + 1 < SERIAL_LINE_CAPACITY && !serialOverflow) serialLine[serialLength++] = c;
     else serialOverflow = true;
   }
 }
 
+// ===== STATE TRANSITIONS AND STATE ACTIONS =====
 void runStateMachine(bool pressed, char cmd, bool moveDone) {
   switch (state) {
     case WAIT_FOR_BOLT:
@@ -307,7 +313,7 @@ void runStateMachine(bool pressed, char cmd, bool moveDone) {
         Serial.println("[ACTION] Sorter stopped. Release switch, then press to confirm selected endpoint.");
       } else if (sorterAtTarget) {
         if (pressed) {
-          sorterPosition = sorterTarget; // Switch confirmation anchors the endpoint exactly.
+          sorterPosition = sorterTarget;
           Serial.println("[EVENT] Sorter endpoint confirmed."); enterState(WAIT_FLAP_BUTTON);
         }
         else if (ENABLE_SWITCH_TIMEOUT && millis() - phaseStartMs >= SWITCH_TIMEOUT_MS) fault("no sorter endpoint confirmation");
@@ -337,12 +343,14 @@ void runStateMachine(bool pressed, char cmd, bool moveDone) {
   }
 }
 
+// ===== EVENT CHECKERS =====
 bool validSwitchPin() {
   int p = TEST_SWITCH_PIN;
-  // Classic ESP32: reject flash pins, nonexistent pins, and inputs without pull-ups.
+
   return p >= 0 && p <= 33 && !(p >= 6 && p <= 11) && p != 20 && p != 24 && !(p >= 28 && p <= 31);
 }
 
+// ===== SETUP AND MAIN LOOP =====
 void setup() {
   Serial.begin(115200);
   Serial.println("\n[TEST] No motors: one switch plus manually entered relative counts.");
@@ -358,7 +366,6 @@ void loop() {
   char cmd = 0;
   bool moveDone = false;
   readSerial(cmd, moveDone);
-  // A press coincident with accepted counts belongs to the old movement only.
-  // The sorter completion branch ignores it; no event is queued for later states.
+
   runStateMachine(pressed, cmd, moveDone);
 }
