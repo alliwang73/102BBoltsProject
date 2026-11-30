@@ -8,8 +8,8 @@ constexpr float INSPECTION_ACCEL_RPM_PER_SEC = 40.0f; // 40 RPM/s = 240 deg/s^2
 const float FUNNEL_PWM_PERCENT = 100.0f;
 // Flap uses encoder feedback with short drive/brake pulses, not PID.
 const int FLAP_OPEN_COUNTS = 400;  // 230 was slightly short; tune mechanically
-const int FLAP_OPEN_TOL_COUNTS = 6; // +/- counts; ~2.4 deg at 910 CPR
-const int FLAP_CLOSE_TOL_COUNTS = 6; // maximum shortfall from closed reference
+const int FLAP_OPEN_TOL_COUNTS = 5; // /- counts; ~2.4 deg at 910 CPR
+const int FLAP_CLOSE_TOL_COUNTS = 10; // maximum shortfall from closed reference
 const int FLAP_CLOSE_MAX_OVERSHOOT_COUNTS = 15; // extra closed: accept without reverse drive
 // Opening only: one long stroke, then use the existing fine/coarse corrections.
 const unsigned long FLAP_OPEN_FIRST_PULSE_MS = 350;
