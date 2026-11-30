@@ -8,8 +8,8 @@ constexpr float INSPECTION_ACCEL_RPM_PER_SEC = 40.0f; // 40 RPM/s = 240 deg/s^2
 const float FUNNEL_PWM_PERCENT = 100.0f;
 // Flap uses encoder feedback with short drive/brake pulses, not PID.
 const int FLAP_OPEN_COUNTS = 400;  // 230 was slightly short; tune mechanically
-const int FLAP_OPEN_TOL_COUNTS = 6; // +/- counts; ~2.4 deg at 910 CPR
-const int FLAP_CLOSE_TOL_COUNTS = 6; // maximum shortfall from closed reference
+const int FLAP_OPEN_TOL_COUNTS = 5; // /- counts; ~2.4 deg at 910 CPR
+const int FLAP_CLOSE_TOL_COUNTS = 10; // maximum shortfall from closed reference
 const int FLAP_CLOSE_MAX_OVERSHOOT_COUNTS = 15; // extra closed: accept without reverse drive
 // Opening only: one long stroke, then use the existing fine/coarse corrections.
 const unsigned long FLAP_OPEN_FIRST_PULSE_MS = 350;
@@ -148,14 +148,14 @@ portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
 
 Preferences prefs;
 
-// State-diagram tracking flags
-bool initialized = false;
+// State diagram boolean flags (tracking state transitions without altering logic)
 bool flapAligned = false;
 bool boltSeated = false;
 bool spinComplete = false;
 bool inspectionPass = false;
 bool sorterAligned = false;
 bool flapRelease = false;
+bool flapClosing = false;
 bool faultRecorded = false;
 
 void setDefaults() {
@@ -212,7 +212,7 @@ void coast(int i) { ledcWrite(PINS[i].in1, 0); ledcWrite(PINS[i].in2, 0); }
 void beginMove(int i, float tgt, bool counted) {
   Motor& m = M[i];
   if (m.st == M_CAL) return;
-  if (m.p.maxPwm <= 0) { m.st = M_FAULT; faultRecorded = true; snprintf(m.fault, sizeof(m.fault), "Motor PWM is set to 0%%"); coast(i); return; }
+  if (m.p.maxPwm <= 0) { m.st = M_FAULT; snprintf(m.fault, sizeof(m.fault), "Motor PWM is set to 0%%"); coast(i); return; }
   uint32_t now = millis();
   if (m.st != M_MOVING) {
     m.angle = m.lastAngle = readCount(i)/cpd(i);
@@ -270,7 +270,6 @@ void rebaseMotor(int i) {   // after cpr change: keep physical position, recompu
 void setFault(int i, const char* msg) {
   Motor& m = M[i];
   m.st = M_FAULT; m.pwm = 0; m.integ = 0; m.kickPhase = 0; m.counted = false;
-  faultRecorded = true;
   strncpy(m.fault, msg, sizeof(m.fault) - 1);
   m.fault[sizeof(m.fault) - 1] = 0;
   driveRaw(i, 0);
@@ -325,4 +324,501 @@ void flapControlStep(float dt, uint32_t now) {
       setFault(0, "Flap moved opposite commanded direction."); return;
     }
     if (labs(delta) < 2) {
-      if (++m.flapNoProgress >= 4) { setFault(0, "Flap no progress under pulses; check binding, power or encoder.");
+      if (++m.flapNoProgress >= 4) { setFault(0, "Flap no progress under pulses; check binding, power or encoder."); return; }
+      m.flapFineExtra += 6;
+    } else {
+      m.flapNoProgress = 0; m.flapFineExtra = 0;
+    }
+    if (absErr < m.flapBestError - 1) {
+      m.flapBestError = absErr; m.flapNoImprovement = 0;
+    } else if (++m.flapNoImprovement >= 6) {
+      setFault(0, "Flap not converging; adjust pulse duration or tolerance."); return;
+    }
+    m.flapBraking = false; m.flapPulseMs = 0;
+  }
+  if (m.flapPulseMs == 0) {
+    if (atFlapTarget) {
+      if (m.flapClosing && error > m.flapTolCounts)
+        Serial.printf("Flap extra closed by %ld counts; accepted without reversal.\n", (long)error);
+      finishMove(0, now, error / cpd(0)); return;
+    }
+    if (m.flapPulses >= FLAP_MAX_PULSES) { setFault(0, "Flap exceeded pulse limit."); return; }
+    if (m.flapDriveDir && dir != m.flapDriveDir && ++m.flapReversals > FLAP_MAX_REVERSALS) {
+      setFault(0, "Flap exceeded correction reversal limit."); return;
+    }
+    m.flapDriveDir = dir;
+    m.flapPulseCount = c;
+    m.flapPulseStart = now;
+    // Positive corrected motion opens. Only the first pulse gets extended.
+    m.flapFastOpeningPulse = (m.flapPulses == 0 && dir > 0 &&
+      absErr > FLAP_OPEN_BRAKE_RESERVE_COUNTS && absErr > FLAP_FINE_ZONE_COUNTS);
+    m.flapPulseMs = m.flapFastOpeningPulse ? FLAP_OPEN_FIRST_PULSE_MS :
+      (absErr > FLAP_FINE_ZONE_COUNTS ? FLAP_COARSE_PULSE_MS :
+      min(FLAP_MAX_FINE_PULSE_MS, FLAP_FINE_PULSE_MS + (unsigned long)m.flapFineExtra));
+    if (m.flapFastOpeningPulse) Serial.println("Flap: fast opening stroke");
+    ++m.flapPulses;
+    m.pwm = dir * cap; driveRaw(0, m.pwm);
+    return;
+  }
+  const long moved = ((long)c - m.flapPulseCount) * m.flapDriveDir;
+  if (moved < -8) { setFault(0, "Flap moved away from target. Check polarity."); return; }
+  // Estimate braking lead from measured velocity, in encoder counts.
+  const float speed = max(0.0f, m.vel * cpd(0) * m.flapDriveDir);
+  int lead = constrain((int)lroundf(speed * FLAP_BRAKE_LEAD_MS / 1000.0f), 0, FLAP_MAX_LEAD_COUNTS);
+  // A larger reserve on the fast initial stroke reduces overshoot.
+  if (m.flapFastOpeningPulse) lead = max(lead, FLAP_OPEN_BRAKE_RESERVE_COUNTS);
+  if (now - m.flapPulseStart >= m.flapPulseMs || atFlapTarget ||
+      dir != m.flapDriveDir || (moved > 0 && absErr <= lead)) {
+    m.pwm = 0; driveRaw(0, 0);
+    m.flapBraking = true; m.flapBrakeStart = now;
+  }
+}
+
+// ----------------------------- CONTROL LOOP ----------------------
+void controlStep(int i, float dt, uint32_t now) {
+  Motor& m = M[i];
+  int32_t c = readCount(i);
+  const int32_t targetCount = (int32_t)lroundf(m.target * cpd(i));
+  const bool inTolerance = labs((long)targetCount - (long)c) <= INSPECTION_TOL_COUNTS;
+  m.angle = c / cpd(i);
+  float vRaw = (m.angle - m.lastAngle) / dt;
+  m.lastAngle = m.angle;
+  m.vel += 0.1f * (vRaw - m.vel);
+
+  if (m.st == M_CAL)   { coast(i); m.pwm = 0; return; }
+  if (m.st == M_FAULT) { driveRaw(i, 0); m.pwm = 0; return; }
+  if (m.st == M_HOLD) {
+    driveRaw(i, 0); m.pwm = 0;
+    // No automatic re-engagement during manual test.  // got bumped
+    return;
+  }
+
+  // ---- unstick kick in progress: rock back, then shove forward ----
+  if (m.kickPhase) {
+    bool freed = m.kickPhase == 2 && fabsf(m.angle - m.kickRef) > KICK_FREE_DEG;  // moving again: stop shoving
+    if (freed && m.kicks) m.kicks--;     // a kick that worked doesn't use up the budget
+    if (!freed && since(now, m.kickUntil) < 0) {
+      int k = (m.kickPhase == 1 ? -KICK_REV_PWM : KICK_FWD_PWM) * m.kickDir;
+      driveRaw(i, k); m.pwm = k; return;
+    }
+    if (!freed && m.kickPhase == 1) {
+      m.kickPhase = 2; m.kickUntil = now + KICK_FWD_MS;
+      m.kickRef = m.angle;
+      int k = KICK_FWD_PWM * m.kickDir;
+      driveRaw(i, k); m.pwm = k; return;
+    }
+    m.kickPhase = 0; m.kickEndMs = stamp(now);
+    m.lastCount = c; m.lastCountMs = now;
+    m.progRef = m.angle; m.progMs = now; m.jitter = 0;
+  }
+
+  // Abort if the motor travels substantially away from its commanded target.
+  // Useful when motor/encoder wiring or saved direction settings have changed.
+  if (fabsf(m.target - m.angle) > fabsf(m.target - m.moveStart) + 3.0f) {
+    setFault(i, "Motor moved away from target. Check motor/encoder polarity.");
+    return;
+  }
+
+  // ---- 1) trapezoidal motion profile for the setpoint ----
+  float dist  = m.target - m.sp;
+  float vDes  = copysignf(fminf(m.p.vmax, sqrtf(2.0f * m.p.acc * fabsf(dist))), dist);
+  float maxDv = m.p.acc * dt;
+  m.spVel += constrain(vDes - m.spVel, -maxDv, maxDv);
+  m.sp    += m.spVel * dt;
+  bool profDone = false;
+  if (fabsf(m.target - m.sp) < 0.05f && fabsf(m.spVel) <= 2.0f * maxDv) {
+    m.sp = m.target; m.spVel = 0; profDone = true;
+  }
+  // if the motor falls behind (sticky spot), the setpoint waits for it instead of
+  // running away, so there's no lurch when it breaks free
+  float lag = m.sp - m.angle;
+  bool  aheadOfMotor = (lag > 0) == (m.target - m.angle > 0);
+  if (aheadOfMotor && fabsf(lag) > MAX_LAG_DEG) m.sp = m.angle + copysignf(MAX_LAG_DEG, lag);
+
+  // ---- 2) PID + friction compensation ----
+  float e  = m.sp - m.angle;
+  float ve = m.spVel - m.vel;
+  if (m.p.ki > 0) {
+    m.integ += e * dt;
+    float lim = I_LIMIT / m.p.ki;
+    m.integ = constrain(m.integ, -lim, lim);
+  } else m.integ = 0;
+  float u   = m.p.kp * e + m.p.ki * m.integ + m.p.kd * ve;
+  float ffs = m.p.ff * fminf(1.0f, fabsf(u) / FF_RAMP);
+  // normal cap is Max PWM; each unstick try lets it push a bit harder
+  int lim   = (int)fminf(255.0f, m.p.maxPwm + m.boost * (255.0f - m.p.maxPwm) / MAX_KICKS);
+  int pwm   = constrain((int)(u + copysignf(ffs, u)), -lim, lim);
+
+  // ---- 3) arrival and breakaway compensation ----
+  float fe = m.target - m.angle;
+  // Only boost a nearly stationary motor in the direction of its target.
+  // Do not apply the minimum when PID is trying to brake or when in tolerance.
+  if (fabsf(m.vel) < SETTLE_VEL && !inTolerance &&
+      fabsf(e) > 0.15f && u * fe > 0.0f) {
+    int floorPwm = min(lim, pwmPercent(i == 0 ? FLAP_PWM_PERCENT : INSPECTION_START_PWM_PERCENT));
+    if (abs(pwm) < floorPwm) pwm = fe > 0 ? floorPwm : -floorPwm;
+  }
+  if (profDone) {
+    if (!m.profDoneSince) m.profDoneSince = stamp(now);
+    if (inTolerance) {
+      // Brake instead of driving through the target while waiting to settle.
+      // If it drifts outside tolerance, PID correction resumes.
+      m.integ = 0;
+      pwm = 0;
+      if (fabsf(m.vel) < SETTLE_VEL) {
+        if (!m.settledSince) m.settledSince = stamp(now);
+        if (since(now, m.settledSince) >= (int32_t)SETTLE_MS) { finishMove(i, now, fe); return; }
+      } else m.settledSince = 0;
+    } else m.settledSince = 0;
+  } else { m.profDoneSince = 0; m.settledSince = 0; }
+
+  // ---- 4) anti-stall, based on real progress toward the target (not just "any count") ----
+  if (c != m.lastCount) { m.lastCount = c; m.lastCountMs = now; if (m.jitter < 60000) m.jitter++; }
+  if (!inTolerance && abs(pwm) >= pwmPercent(40.0f) &&
+      since(now, m.lastCountMs) > 500) {
+    setFault(i, "No encoder counts under drive for 500 ms. Check PWM, wiring or binding.");
+    return;
+  }
+  float want = (e >= 0) ? 1.0f : -1.0f;
+  if (fabsf(m.angle - m.moveStart) > 2.0f * PROGRESS_DEG) m.everMoved = true;
+  if (fabsf(e) < STALL_ERR_DEG || (m.angle - m.progRef) * want > PROGRESS_DEG) {
+    m.progRef = m.angle; m.progMs = now; m.jitter = 0;          // tracking fine / making progress
+  } else if (since(now, m.progMs) > (int32_t)STALL_MS) {
+    if (!m.everMoved && m.kicks >= 1) {   // never moved at all, even after a full-power burst
+      setFault(i, "Motor was driven but the encoder saw no motion. Check the encoder plug, 3V and GND, or raise Max PWM if the motor can't start.");
+      return;
+    }
+    if (m.everMoved && m.jitter > JITTER_COUNTS) {
+      setFault(i, "Encoder counts flicker but the angle never changes: one encoder channel is dead or noisy. Check OUT A/B, 3V and GND.");
+      return;
+    }
+    if (false) {
+      m.kicks++; m.totalKicks++;
+      if (m.boost < MAX_KICKS) m.boost++;
+      m.kickDir = (e > 0) ? 1 : -1;
+      m.kickRef = m.angle;
+      m.kickPhase = 1; m.kickUntil = now + KICK_REV_MS;
+      int k = -KICK_REV_PWM * m.kickDir;
+      driveRaw(i, k); m.pwm = k;
+      return;
+    }
+    setFault(i, "Not moving: no encoder progress. Check wiring, power, or a jam.");
+    return;
+  }
+  if (fabsf(e) < 1.0f) { m.kicks = 0; m.boost = 0; }   // tracking again -> back to normal
+
+  // ---- 4b) move taking far too long (catches anything else) ----
+  {
+    float span    = fabsf(m.target - m.moveStart);
+    float expectS = span / m.p.vmax + 2.0f * m.p.vmax / m.p.acc + 2.0f;
+    if (since(now, m.moveT0) > (int32_t)(1000.0f * (2.0f * expectS + 5.0f))) {
+      setFault(i, "Move timed out: took far longer than the speed setting allows. Check encoder wiring and the Counts per rev setting.");
+      return;
+    }
+  }
+
+  // ---- 5) wrong direction (motor vs encoder reversed) ----
+  bool recentKick = m.kickEndMs && since(now, m.kickEndMs) < 500;
+  if (!recentKick && abs(pwm) > m.p.ff + 30 && fabsf(m.vel) > 60 && ((pwm > 0) != (m.vel > 0))) {
+    if (!m.wrongWaySince) m.wrongWaySince = stamp(now);
+    if (since(now, m.wrongWaySince) > (int32_t)WRONG_WAY_MS) {
+      setFault(i, "Motor and encoder disagree on direction. Open Tuning and tick Flip motor direction.");
+      return;
+    }
+  } else m.wrongWaySince = 0;
+
+  m.pwm = pwm;
+  driveRaw(i, pwm);
+}
+
+const char* NS[2] = {"lab2_m1", "lab2_m2"};   // new names = new slow defaults load
+void loadParams(int i) {
+  Params& p = M[i].p;
+  prefs.begin(NS[i], true);
+  p.cpr  = prefs.getFloat("cpr", p.cpr);   p.kp = prefs.getFloat("kp", p.kp);
+  p.ki   = prefs.getFloat("ki", p.ki);     p.kd = prefs.getFloat("kd", p.kd);
+  p.vmax = prefs.getFloat("vmax", p.vmax); p.acc = prefs.getFloat("acc", p.acc);
+  p.ff   = prefs.getFloat("ff", p.ff);     p.step = prefs.getFloat("step", p.step);
+  p.maxPwm = prefs.getFloat("mp", p.maxPwm);
+  p.flipMotor = prefs.getBool("fm", p.flipMotor);
+  p.flipEnc   = prefs.getBool("fe", p.flipEnc);
+  prefs.end();
+}
+
+// Flap = M1, spinner = M2. Change sign if opening direction is opposite.
+const int FLAP=0, SPINNER=1;
+const int F1=4, F2=22, GOOD_SW=14, BAD_SW=13;
+enum Stage { IDLE, ALIGN, READY, FLIP, BOLT, SPIN, DECIDE, FUNNEL, OPENING, DISPENSE, CLOSING };
+Stage stage=IDLE;
+int funnelSide=0, desired=0;
+float closedAngle=0;
+unsigned long funnelStart=0;
+String line;
+void funnelStop(){ ledcWrite(F1,0); ledcWrite(F2,0); }
+
+// ----------------------------- FLIPPER SERVO ---------------------
+// Driven directly with LEDC at 50 Hz (no ESP32Servo library, so it
+// can't take PWM channels from the motors). Runs without delay() so
+// the motor control loop keeps running during the flip.
+int servoPos = SERVO_START;
+int servoPhase = 0;            // 0 = idle, 4 = homing, 1 = going to END, 2 = holding, 3 = returning
+unsigned long servoTimer = 0;
+
+void servoWrite(int deg) {
+  deg = constrain(deg, 0, 180);
+  uint32_t us = SERVO_MIN_US + (uint32_t)(SERVO_MAX_US - SERVO_MIN_US) * deg / 180;
+  ledcWrite(SERVO_PIN, us * 16384 / 20000);   // 14-bit duty, 20 ms period
+}
+
+void servoHome() {
+  servoPhase = 0;
+  servoPos = SERVO_START;
+  servoWrite(servoPos);
+}
+
+void startFlip() {
+  servoPos = SERVO_START;
+  servoWrite(servoPos);        // make sure it's back home first
+  servoPhase = 4;              // wait there before flipping
+  servoTimer = millis();
+  stage = FLIP;
+  Serial.println("FLIPPING BOLT");
+}
+
+// Call every loop. Returns true once the flip is finished and the servo is home.
+bool updateFlip() {
+  unsigned long wait = (servoPhase == 2) ? SERVO_HOLD_MS
+                     : (servoPhase == 4) ? SERVO_HOME_WAIT_MS
+                     : SERVO_STEP_MS;
+  if (millis() - servoTimer < wait) return false;
+  servoTimer = millis();
+  int dir = (SERVO_END > SERVO_START) ? 1 : -1;
+
+  if (servoPhase == 4) {                 // home reached, start the flip
+    servoPhase = 1;
+  } else if (servoPhase == 1) {                 // turn from START to END
+    servoPos += dir * SERVO_STEP;
+    if ((servoPos - SERVO_END) * dir >= 0) { servoPos = SERVO_END; servoPhase = 2; }
+    servoWrite(servoPos);
+  } else if (servoPhase == 2) {          // done holding at END
+    servoPhase = 3;
+  } else if (servoPhase == 3) {          // turn back from END to START
+    servoPos -= dir * SERVO_STEP;
+    if ((SERVO_START - servoPos) * dir >= 0) {
+      servoHome();
+      return true;
+    }
+    servoWrite(servoPos);
+  }
+  return false;
+}
+
+void abortTest(const char* why){
+  funnelStop(); funnelSide=0;
+  servoHome();
+  for(int i=0;i<2;i++){ stopMotor(i); coast(i); }
+  stage=IDLE;
+  if (strncmp(why, "FAULT", 5) == 0 || strcmp(why, "Funnel timeout") == 0 || strcmp(why, "Motor fault") == 0) {
+    faultRecorded = true;
+  } else {
+    faultRecorded = false;
+  }
+  Serial.println(why); Serial.println("Type go to realign flap and restart.");
+}
+// Switches are the source of truth. Neither pressed is a valid unknown state.
+bool detectFunnelPosition(bool report) {
+  const bool good = digitalRead(GOOD_SW) == LOW;
+  const bool bad = digitalRead(BAD_SW) == LOW;
+  if (good && bad) { abortTest("FAULT: both funnel switches pressed"); return false; }
+  funnelSide = good ? 1 : bad ? -1 : 0;
+  if (report) {
+    Serial.printf("Funnel switches: GOOD %s, BAD %s\n", good ? "pressed" : "released", bad ? "pressed" : "released");
+    Serial.println(funnelSide == 1 ? "Funnel position GOOD (auto)" : funnelSide == -1 ? "Funnel position BAD (auto)" : "Funnel position UNKNOWN; continuing.");
+  }
+  return true;
+}
+void askBolt(){stage=BOLT; Serial.println("Is the bolt in the chamber? (yes/no, or flip to run the flipper again)");}
+void openFlap(){
+  funnelStop(); Serial.println("READY TO DISPENSE: opening flap");
+  M[FLAP].flapClosing = false;
+  M[FLAP].flapTolCounts = FLAP_OPEN_TOL_COUNTS;
+  flapRelease = true;
+  flapClosing = false;
+  beginMove(FLAP,closedAngle+FLAP_OPEN_COUNTS/cpd(FLAP),true); stage=OPENING;
+}
+void route(int side){
+  desired=side;
+  if(!detectFunnelPosition(false)) return;
+  if(funnelSide==side){
+    sorterAligned = true;
+    Serial.println("Funnel already at requested side; limit confirmed");
+    openFlap();
+    return;
+  }
+  int duty=pwmPercent(FUNNEL_PWM_PERCENT);
+  if (!duty) { abortTest("Funnel PWM is set to 0%"); return; }
+  sorterAligned = false;
+  funnelSide=0; funnelStart=millis(); stage=FUNNEL;
+  ledcWrite(F1,side==1?0:duty); ledcWrite(F2,side==1?duty:0);
+  Serial.println(side==1?"Routing GOOD":"Routing BAD");
+}
+void command(String cmd){
+  cmd.trim(); cmd.toLowerCase(); if(!cmd.length())return;
+  if(cmd=="s"||cmd=="stop"){abortTest("STOPPED");return;}
+  bool yes=cmd=="yes"||cmd=="y", no=cmd=="no"||cmd=="n";
+  switch(stage){
+    case IDLE:
+      if(cmd=="go"){
+        // No motor drive or electrical braking during manual alignment.
+        faultRecorded = false;
+        flapAligned = false;
+        boltSeated = false;
+        spinComplete = false;
+        sorterAligned = false;
+        flapRelease = false;
+        flapClosing = false;
+        funnelStop();
+        for(int i=0;i<2;i++){stopMotor(i);coast(i);}
+        stage=ALIGN;
+        Serial.println("Manually position flap fully CLOSED. Send ok when ready.");
+        Serial.println("Flap motor is in coast mode. Encoder tracking remains active.");
+      } break;
+    case ALIGN: {
+      if(cmd!="ok"){
+        Serial.println("Manually position flap fully CLOSED. Send ok when ready.");
+        break;
+      }
+      // Capture the actual encoder position, not a commanded position.
+      const int32_t count=readCount(FLAP);
+      closedAngle=count/cpd(FLAP);
+      M[FLAP].angle=M[FLAP].lastAngle=closedAngle;
+      M[FLAP].vel=0;
+      stopMotor(FLAP);
+      coast(FLAP);
+      Serial.printf("Closed reference saved: %ld counts.\n",(long)count);
+      if(!detectFunnelPosition(true)) break;
+      flapAligned = true;
+      stage=READY;
+      Serial.println("Ready to start cycle. Type start.");
+      break;
+    }
+    case READY:
+      if(cmd=="start"){
+        if(readCount(FLAP)!=(int32_t)lroundf(closedAngle*cpd(FLAP))){
+          flapAligned = false;
+          stage=ALIGN;
+          Serial.println("Flap moved since alignment. Manually position flap CLOSED and send ok again.");
+        }else if(detectFunnelPosition(false)) {
+          boltSeated = false;
+          spinComplete = false;
+          sorterAligned = false;
+          flapRelease = false;
+          flapClosing = false;
+          startFlip();
+        }
+      } break;
+    case BOLT:
+      if(cmd=="flip"){boltSeated=false;startFlip();break;}
+      if(yes){
+        boltSeated = true;
+        spinComplete = false;
+        const int32_t startCount = readCount(SPINNER);
+        const int32_t targetCount = startCount + INSPECTION_ROTATION_COUNTS;
+        Serial.println("BOLT IN INSPECTION CHAMBER: rotating");
+        Serial.printf("Inspection start %ld, target %ld, travel %+d counts, speed %.2f RPM\n",
+          (long)startCount, (long)targetCount, INSPECTION_ROTATION_COUNTS, INSPECTION_SPEED_RPM);
+        beginMove(SPINNER,targetCount/cpd(SPINNER),true);
+        stage=SPIN;
+      }else if(no){
+        boltSeated = false;
+        Serial.println("Awaiting manual fix. Type yes when ready, or flip to run the flipper again.");
+      }
+      break;
+    case DECIDE:
+      if(cmd=="g"||cmd=="good"){inspectionPass=true;route(1);}
+      else if(cmd=="b"||cmd=="bad"){inspectionPass=false;route(-1);}
+      break;
+    case DISPENSE:
+      if(yes){
+        Serial.println("Closing flap");
+        flapClosing = true;
+        M[FLAP].flapClosing=true;
+        M[FLAP].flapTolCounts=FLAP_CLOSE_TOL_COUNTS;
+        beginMove(FLAP,closedAngle,true);
+        stage=CLOSING;
+      }else if(no){
+        flapRelease = true;
+        Serial.println("Awaiting manual intervention. Type yes when ready.");
+      }
+      break;
+    default: Serial.println("Motion in progress. Type stop to abort.");break;
+  }
+}
+void setup(){
+  Serial.begin(115200);
+  pinMode(F1,OUTPUT);pinMode(F2,OUTPUT);digitalWrite(F1,LOW);digitalWrite(F2,LOW);
+  bool fa=ledcAttach(F1,PWM_FREQ,PWM_RES), fb=ledcAttach(F2,PWM_FREQ,PWM_RES);
+  if(!fa||!fb){funnelStop();Serial.println("Funnel PWM setup failed; reset required");while(true)delay(100);}
+  funnelStop();
+  // Flipper servo: 50 Hz servo signal, 14-bit resolution
+  if(!ledcAttach(SERVO_PIN,50,14)){Serial.println("Servo PWM setup failed; reset required");while(true)delay(100);}
+  servoHome();
+  pinMode(GOOD_SW,INPUT_PULLUP);pinMode(BAD_SW,INPUT_PULLUP);
+  setDefaults();
+  for(int i=0;i<2;i++){
+    loadParams(i);
+    // Explicit inspection speed/acceleration settings override stored preferences.
+    if (i == SPINNER) {
+      M[i].p.vmax = INSPECTION_SPEED_RPM * 6.0f;
+      M[i].p.acc = INSPECTION_ACCEL_RPM_PER_SEC * 6.0f;
+    }
+    // Preserve the verified spinner encoder correction. Flap positive drive opens.
+    M[i].p.flipEnc = (i == FLAP) ? FLAP_FLIP_ENCODER : INSPECTION_FLIP_ENCODER;
+    if (i == FLAP) M[i].p.flipMotor = false;
+    // Top-of-file PWM settings always override stored max PWM.
+    M[i].p.maxPwm = pwmPercent(i==FLAP?FLAP_PWM_PERCENT:INSPECTION_PWM_PERCENT);
+    M[i].p.ff = pwmPercent(i==FLAP?FLAP_FRICTION_PWM_PERCENT:INSPECTION_FRICTION_PWM_PERCENT);
+    bool a=ledcAttach(PINS[i].in1,PWM_FREQ,PWM_RES), b=ledcAttach(PINS[i].in2,PWM_FREQ,PWM_RES);
+    if(!a||!b){coast(i);Serial.println("PWM setup failed; reset required");while(true)delay(100);}
+    coast(i);enc[i].a=PINS[i].encA;enc[i].b=PINS[i].encB;enc[i].count=0;
+    pinMode(enc[i].a,INPUT_PULLUP);pinMode(enc[i].b,INPUT_PULLUP);
+    enc[i].last=(digitalRead(enc[i].a)<<1)|digitalRead(enc[i].b);
+    attachInterruptArg(digitalPinToInterrupt(enc[i].a),encISR,&enc[i],CHANGE);
+    attachInterruptArg(digitalPinToInterrupt(enc[i].b),encISR,&enc[i],CHANGE);
+  }
+  Serial.printf("PWM limits: flap %.1f%%, inspection %.1f%%, funnel %.1f%% (fixed)\n", constrain(FLAP_PWM_PERCENT,0.0f,100.0f),constrain(INSPECTION_PWM_PERCENT,0.0f,100.0f),constrain(FUNNEL_PWM_PERCENT,0.0f,100.0f));
+  Serial.printf("Inspection: %+.0f counts, target speed %.2f RPM, acceleration %.2f RPM/s, encoder %.2f counts/rev\n",
+    (double)INSPECTION_ROTATION_COUNTS, INSPECTION_SPEED_RPM, INSPECTION_ACCEL_RPM_PER_SEC, M[SPINNER].p.cpr);
+  Serial.printf("Inspection tolerance: +/- %d counts; flap extra-close limit: %d counts\n", INSPECTION_TOL_COUNTS, FLAP_CLOSE_MAX_OVERSHOOT_COUNTS);
+  Serial.printf("Flipper servo: pin %d, start %d deg, end %d deg\n", SERVO_PIN, SERVO_START, SERVO_END);
+  detectFunnelPosition(true);
+  Serial.println("V13 ready. Type go. Type stop at any time.");
+}
+void loop(){
+  while(Serial.available()){
+    char c=Serial.read();if(c=='\r'||c=='\n'){if(line.length()){command(line);line="";}}else if(line.length()<80)line+=c;
+  }
+  static uint32_t last=micros();uint32_t now=micros();
+  if(now-last>=2000){float dt=constrain((now-last)*1e-6f,0.0005f,0.02f);last=now;
+    for(int i=0;i<2;i++){
+      if(M[i].st==M_MOVING){if(i==FLAP)flapControlStep(dt,millis());else controlStep(i,dt,millis());}
+      else {M[i].angle=readCount(i)/cpd(i);M[i].lastAngle=M[i].angle;M[i].vel=0;}
+      if(M[i].st==M_FAULT){Serial.printf("Motor %d (%s): count %ld, target %ld counts.\n", i+1, i==FLAP?"flap":"inspection", (long)readCount(i), (long)lroundf(M[i].target*cpd(i)));Serial.println(M[i].fault);abortTest("Motor fault");return;}
+    }
+  }
+  if(stage==FLIP && updateFlip()){Serial.println("Flip complete.");askBolt();}
+  if(stage==SPIN && M[SPINNER].st==M_HOLD){
+    spinComplete = true;
+    stage=DECIDE;
+    Serial.printf("Inspection final count: %ld (target %ld)\n", (long)readCount(SPINNER), (long)lroundf(M[SPINNER].target*cpd(SPINNER)));
+    Serial.println("Inspection rotation complete. Is the bolt good or bad? (g/b)");
+  }
+  if(stage==FUNNEL){
+    if(digitalRead(GOOD_SW)==LOW && digitalRead(BAD_SW)==LOW){abortTest("FAULT: both switches pressed");return;}
+    if(digitalRead(desired==1?GOOD_SW:BAD_SW)==LOW){funnelStop();funnelSide=desired;sorterAligned=true;Serial.println(desired==1?"Funnel position GOOD":"Funnel position BAD");openFlap();}
+    else if(millis()-funnelStart>=5000){abortTest("Funnel timeout");return;}
+  }
+  if(stage==OPENING && M[FLAP].st==M_HOLD){flapRelease=true;stage=DISPENSE;Serial.printf("Flap open count: %ld\n", (long)readCount(FLAP));Serial.println("Is the bolt dispensed? (yes/no)");}
+  if(stage==CLOSING && M[FLAP].st==M_HOLD){flapRelease=false;flapClosing=false;boltSeated=false;spinComplete=false;Serial.printf("Flap closed count: %ld (reference %ld)\n", (long)readCount(FLAP), (long)lroundf(closedAngle*cpd(FLAP)));Serial.println("Flap closed. Cycle complete.");startFlip();}
+  delay(1);
+}
